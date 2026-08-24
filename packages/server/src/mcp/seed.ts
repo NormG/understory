@@ -1,5 +1,4 @@
-import type { KnowledgeBase } from "@understory/core";
-import type { TreeNode } from "@understory/core";
+import { listInbox, type KnowledgeBase, type TreeNode } from "@understory/core";
 
 const MAX_SEED_CHARS = 3000;
 const MAX_DESCRIPTIONS_PER_SEGMENT = 10;
@@ -15,7 +14,12 @@ const MAX_DESCRIPTIONS_PER_SEGMENT = 10;
  * igniting the "memory might know this" instinct.
  */
 export async function buildSeedMemory(kb: KnowledgeBase): Promise<string> {
-  const [tree, types, log] = await Promise.all([kb.listTree(), kb.listTypes(), kb.readLog()]);
+  const [tree, types, log, inbox] = await Promise.all([
+    kb.listTree(),
+    kb.listTypes(),
+    kb.readLog(),
+    listInbox(kb.bundle.root, 20),
+  ]);
 
   const segments: string[] = [];
   const rootDescriptions: string[] = [];
@@ -51,6 +55,12 @@ export async function buildSeedMemory(kb: KnowledgeBase): Promise<string> {
     `Memory segments:\n${segments.join("\n") || "(empty — nothing stored yet)"}`,
   ];
   if (recent.length > 0) sections.push(`Recent activity:\n${recent.join("\n")}`);
+  if (inbox.length > 0) {
+    sections.push(
+      `Inbox (queued, not yet concepts — dream will persist):\n` +
+        inbox.map((n) => `- ${n.kind} ${n.id}: ${n.content.replace(/\s+/g, " ").slice(0, 80)}`).join("\n")
+    );
+  }
 
   let seed = sections.join("\n\n");
   if (seed.length > MAX_SEED_CHARS) {
@@ -101,6 +111,6 @@ ${seed}
 How to use your memory:
 - BEFORE answering anything related to the topics above, call memory_query — the answer may already be stored. Prefer stored knowledge over guessing.
 - When you learn a lasting fact, decision, preference, or piece of documentation, persist it with memory_add. If it isn't stored, it will be forgotten.
-- When existing knowledge turns out to be wrong or outdated, fix it with memory_update.
+- When existing knowledge turns out to be wrong or outdated, queue the correction with memory_update (applied on the next dream, same inbox as memory_add).
 - memory_status reports size and health of the memory.`;
 }

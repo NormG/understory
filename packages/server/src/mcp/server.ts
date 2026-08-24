@@ -1,12 +1,12 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { KnowledgeBase, runMutation, runQueryCached, type MutationOutcome } from "@understory/core";
+import { KnowledgeBase, countInbox, enqueueInbox, isDreamBusy, runClerk, runMutation, runQueryCached, type MutationOutcome } from "@understory/core";
 import { buildSeedMemory, seedInstructions } from "./seed.js";
 
 /**
- * Build the OKF MCP server. Each knowledge tool internally drives the LLM
- * agent (OKF spec in its system prompt) against the bundle.
- * Transport-agnostic — used by both the stdio bin and the HTTP endpoint.
+ * memory_add / memory_update enqueue `.inbox/`. The mail clerk (no LLM)
+ * appends hinted adds onto existing paths. The stacks librarian dreams the
+ * rest. Query and maintain still run at the desk.
  *
  * Seed memory: a session-start overview of what the KB contains, injected via
  * BOTH channels that reach the client LLM — the initialize `instructions`
@@ -40,6 +40,16 @@ export async function buildMcpServer(kb: KnowledgeBase): Promise<McpServer> {
       inputSchema: { question: z.string().describe("The question to answer") },
     },
     async ({ question }) => {
+      if (await isDreamBusy()) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: "Librarian is napping (stacks dream). Wait; retry when the dream finishes. Do not stack queries.",
+            },
+          ],
+        };
+      }
       const { answer, source } = await runQueryCached(kb, question);
       const marker = source === "cache" ? "\n\n(cached answer)" : source === "hot" ? "\n\n(hot memory)" : "";
       return {
@@ -67,11 +77,23 @@ export async function buildMcpServer(kb: KnowledgeBase): Promise<McpServer> {
   const mutationOutcomeResponse = (outcome: MutationOutcome) => {
     if (outcome.ok) {
       const { summary, filesChanged } = outcome.result;
+      if (filesChanged.length === 0) {
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text:
+                "Mutation failed: Mutation wrote no files. The model did not call write_concept or patch_concept. A text LOG SUMMARY is not a write.",
+            },
+          ],
+          isError: true,
+        };
+      }
       return {
         content: [
           {
             type: "text" as const,
-            text: `${summary}\n\nFiles changed:\n${filesChanged.map((f) => `- ${f}`).join("\n") || "- none"}`,
+            text: `${summary}\n\nFiles changed:\n${filesChanged.map((f) => `- ${f}`).join("\n")}`,
           },
         ],
       };
@@ -97,7 +119,7 @@ export async function buildMcpServer(kb: KnowledgeBase): Promise<McpServer> {
     {
       title: "Add knowledge",
       description:
-        "Provide free-form knowledge (facts, docs, decisions, runbooks). An internal agent searches for overlap, then creates or extends OKF concepts; indexes and the update log are maintained automatically.",
+        "Record free-form knowledge. Dropped in the mailbox. The mail clerk appends immediately if suggested_path already exists (no LLM). Otherwise it waits for the clerk sweep or the stacks dream.",
       inputSchema: {
         content: z.string().describe("The knowledge to record, in any prose form"),
         suggested_path: z
@@ -107,22 +129,38 @@ export async function buildMcpServer(kb: KnowledgeBase): Promise<McpServer> {
       },
     },
     async ({ content, suggested_path }) => {
-      // Wrap the payload as an explicit directive. Bare content (e.g. a plain
-      // fact like "The user's name is Anirban Kar.") otherwise reads as a chat
-      // message and the agent replies conversationally instead of persisting it.
-      const instruction =
-        `Persist the following knowledge into the knowledge base. First search for ` +
-        `related or owning concepts. If this is an attribute or detail of an ` +
-        `existing concept, patch it into that concept rather than creating a new ` +
-        `one. Only a distinct stand-alone entity or substantial topic gets its own ` +
-        `concept — and then you must also patch the related existing concepts to ` +
-        `link back to it. This is content to store, not a message to answer — you ` +
-        `must use the write tools.\n\n` +
-        `KNOWLEDGE TO RECORD:\n${content}` +
-        (suggested_path ? `\n\nIf it fits, place new content at ${suggested_path}.` : "");
-      const outcome = await runMutation(kb, instruction);
+      const note = await enqueueInbox(kb.bundle.root, content, suggested_path);
+      const clerk = await runClerk(kb, [note]);
+      const pending = await countInbox(kb.bundle.root);
       await refreshSeed();
-      return mutationOutcomeResponse(outcome);
+      if (clerk.filed.includes(note.id)) {
+        const path = suggested_path ?? clerk.filesChanged[0] ?? "";
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text:
+                `Filed by mail clerk (append, no LLM).\n` +
+                `id: ${note.id}\n` +
+                (path ? `path: ${path}\n` : "") +
+                `pending: ${pending}`,
+            },
+          ],
+        };
+      }
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text:
+              `Queued for librarian dream (clerk could not file).\n` +
+              `id: ${note.id}\n` +
+              `pending: ${pending}\n` +
+              (suggested_path ? `suggested_path: ${suggested_path}\n` : "") +
+              `Reason: ${clerk.skipped[0]?.reason ?? "unknown"}. memory_status.inboxPending is the count.`,
+          },
+        ],
+      };
     }
   );
 
@@ -131,15 +169,28 @@ export async function buildMcpServer(kb: KnowledgeBase): Promise<McpServer> {
     {
       title: "Update knowledge",
       description:
-        "Instruct a change to existing knowledge (correct a fact, deprecate a concept, restructure). An internal agent locates the concepts and applies targeted edits.",
+        "Queue a change to existing knowledge (correct a fact, deprecate a concept, restructure). Returns immediately. A later dream pass locates the concepts and applies the edit. Not applied yet.",
       inputSchema: {
         instruction: z.string().describe("What to change, in natural language"),
       },
     },
     async ({ instruction }) => {
-      const outcome = await runMutation(kb, instruction);
+      const note = await enqueueInbox(kb.bundle.root, instruction, undefined, "update");
+      const pending = await countInbox(kb.bundle.root);
       await refreshSeed();
-      return mutationOutcomeResponse(outcome);
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text:
+              `Queued for dream (not applied yet).\n` +
+              `id: ${note.id}\n` +
+              `kind: update\n` +
+              `pending: ${pending}\n` +
+              `Dream will apply inbox updates with patch_concept. memory_status.inboxPending is the count.`,
+          },
+        ],
+      };
     }
   );
 
@@ -152,7 +203,12 @@ export async function buildMcpServer(kb: KnowledgeBase): Promise<McpServer> {
       inputSchema: {},
     },
     async () => {
-      const [report, lint, types] = await Promise.all([kb.validate(), kb.lint(), kb.listTypes()]);
+      const [report, lint, types, inboxPending] = await Promise.all([
+        kb.validate(),
+        kb.lint(),
+        kb.listTypes(),
+        countInbox(kb.bundle.root),
+      ]);
       return {
         content: [
           {
@@ -162,6 +218,7 @@ export async function buildMcpServer(kb: KnowledgeBase): Promise<McpServer> {
                 conformant: report.conformant,
                 concepts: report.conceptCount,
                 directories: report.directoryCount,
+                inboxPending,
                 types,
                 errors: report.issues.filter((i) => i.severity === "error"),
                 warnings: report.issues.filter((i) => i.severity === "warning").length,
@@ -190,6 +247,16 @@ export async function buildMcpServer(kb: KnowledgeBase): Promise<McpServer> {
       inputSchema: {},
     },
     async () => {
+      if (await isDreamBusy()) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: "Librarian is napping (stacks dream). Wait; retry when the dream finishes.",
+            },
+          ],
+        };
+      }
       const before = await kb.lint();
       if (before.healthy) {
         return {

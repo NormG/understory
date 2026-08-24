@@ -1,6 +1,7 @@
 import { createAnthropic } from "@ai-sdk/anthropic";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import type { LanguageModel } from "ai";
+import { Agent, fetch as undiciFetch } from "undici";
 
 type ResolvedLanguageModel = Extract<LanguageModel, { doGenerate: unknown }>;
 
@@ -11,6 +12,179 @@ export interface ModelConfig {
   apiKey: string;
   format: ApiFormat;
   model: string;
+}
+
+/** OpenAI `reasoning_effort` values Ollama maps onto `think`. */
+const REASONING_EFFORTS = new Set([
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "max",
+  "xhigh",
+  "ultra",
+]);
+
+/**
+ * Ollama does not accept Modelfile `PARAMETER think`. Thinking is per-request
+ * OpenAI `reasoning_effort` (`none` → think false). Default is `none`.
+ * `LLM_REASONING_EFFORT=default` omits the field (model default).
+ * @param env Process env (LLM_REASONING_EFFORT)
+ */
+export function resolveReasoningEffort(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const raw = env.LLM_REASONING_EFFORT;
+  if (raw === undefined || raw === "") return "none";
+  if (raw === "default") return undefined;
+  if (!REASONING_EFFORTS.has(raw)) {
+    throw new Error(
+      `LLM_REASONING_EFFORT must be one of ${[...REASONING_EFFORTS].join(", ")}, or "default" to omit`
+    );
+  }
+  return raw;
+}
+
+/**
+ * Inject `reasoning_effort` unless the request already set it.
+ * @param body OpenAI chat-completions JSON body
+ * @param env Process env for LLM_REASONING_EFFORT
+ */
+export function applyReasoningEffort(
+  body: Record<string, unknown>,
+  env: NodeJS.ProcessEnv = process.env
+): Record<string, unknown> {
+  if (body.reasoning_effort != null) return body;
+  const effort = resolveReasoningEffort(env);
+  if (effort === undefined) return body;
+  return { ...body, reasoning_effort: effort };
+}
+
+/**
+ * Pin the Ollama model in RAM. Cold loads can trip client MCP timeouts
+ * and dream `Headers Timeout Error`. Default `-1` (never unload).
+ * Set `LLM_KEEP_ALIVE=0` to omit; otherwise pass Ollama's keep_alive
+ * (`-1`, seconds, or a duration string like `24h`).
+ * @param body OpenAI chat-completions JSON body
+ * @param env Process env for LLM_KEEP_ALIVE
+ */
+export function applyOllamaKeepAlive(
+  body: Record<string, unknown>,
+  env: NodeJS.ProcessEnv = process.env
+): Record<string, unknown> {
+  if (body.keep_alive != null) return body;
+  const raw = env.LLM_KEEP_ALIVE;
+  if (raw === "0" || raw === "false") return body;
+  const keepAlive = raw === undefined || raw === "" ? -1 : parseOllamaKeepAlive(raw);
+  return { ...body, keep_alive: keepAlive };
+}
+
+function parseOllamaKeepAlive(raw: string): number | string {
+  if (raw === "-1") return -1;
+  if (/^\d+$/.test(raw)) return Number(raw);
+  return raw;
+}
+
+/**
+ * OpenAI-compat body tweaks for Ollama (think + keep_alive).
+ * @param body OpenAI chat-completions JSON body
+ * @param env Process env for LLM_REASONING_EFFORT and LLM_KEEP_ALIVE
+ * @returns body with those fields filled when unset
+ */
+export function applyOpenAiRequestBody(
+  body: Record<string, unknown>,
+  env: NodeJS.ProcessEnv = process.env
+): Record<string, unknown> {
+  return applyOllamaKeepAlive(applyReasoningEffort(body, env), env);
+}
+
+const WARMUP_TIMEOUT_MS = 600_000;
+
+/**
+ * Undici's default `headersTimeout` is 300s. Some OpenAI-compat endpoints
+ * (Ollama included) do not send response headers until the full completion
+ * is done, so a slow local turn still decoding dies at 5m with
+ * `UND_ERR_HEADERS_TIMEOUT`. 20 minutes covers prefill + a long tool call.
+ */
+export const DEFAULT_LLM_FETCH_TIMEOUT_MS = 20 * 60_000;
+const MIN_LLM_FETCH_TIMEOUT_MS = 60_000;
+
+/**
+ * LLM HTTP timeout (headers and body). Override with `LLM_FETCH_TIMEOUT_MS`.
+ * @param env Process env
+ * @returns Timeout in milliseconds
+ */
+export function resolveLlmFetchTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.LLM_FETCH_TIMEOUT_MS;
+  if (raw === undefined || raw === "") return DEFAULT_LLM_FETCH_TIMEOUT_MS;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < MIN_LLM_FETCH_TIMEOUT_MS) {
+    throw new Error(`LLM_FETCH_TIMEOUT_MS must be a number >= ${MIN_LLM_FETCH_TIMEOUT_MS}`);
+  }
+  return n;
+}
+
+/**
+ * Fetch for OpenAI-compat LLM calls with an undici Agent whose timeouts
+ * match `LLM_FETCH_TIMEOUT_MS`.
+ * @param env Process env for the timeout
+ * @returns fetch implementation for the AI SDK provider
+ */
+export function createLlmFetch(env: NodeJS.ProcessEnv = process.env): typeof fetch {
+  const timeout = resolveLlmFetchTimeoutMs(env);
+  const agent = new Agent({
+    connectTimeout: 60_000,
+    headersTimeout: timeout,
+    bodyTimeout: timeout,
+  });
+  return ((input, init) =>
+    undiciFetch(input as string | URL, { ...(init ?? {}), dispatcher: agent } as never)) as typeof fetch;
+}
+
+/**
+ * Load the Ollama model with no token decode so the next generate is not a
+ * cold 10 GiB load. Stacks calls this immediately before each dream.
+ * Skips unless `LLM_API_BASE_URL` uses port 11434, or `OLLAMA_WARMUP=1`.
+ * @param env LLM_API_BASE_URL, LLM_MODEL, optional LLM_KEEP_ALIVE / OLLAMA_WARMUP
+ * @returns true when Ollama accepted the pin; false when warmup is skipped
+ */
+export async function warmupOllamaModel(env: NodeJS.ProcessEnv = process.env): Promise<boolean> {
+  const baseURL = env.LLM_API_BASE_URL?.trim();
+  const model = env.LLM_MODEL?.trim();
+  if (!baseURL || !model) return false;
+  if (!isOllamaBaseUrl(baseURL) && env.OLLAMA_WARMUP !== "1" && env.OLLAMA_WARMUP !== "true") {
+    return false;
+  }
+  const origin = ollamaApiOrigin(baseURL);
+  const body: Record<string, unknown> = {
+    model,
+    prompt: "",
+    stream: false,
+    options: { num_predict: 0 },
+    ...applyOllamaKeepAlive({}, env),
+  };
+  const res = await fetch(`${origin}/api/generate`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(WARMUP_TIMEOUT_MS),
+  });
+  if (!res.ok) {
+    throw new Error(`Ollama warmup failed: ${res.status}`);
+  }
+  return true;
+}
+
+/** Strip a trailing `/v1` so native Ollama `/api/*` URLs resolve. */
+function ollamaApiOrigin(baseURL: string): string {
+  return baseURL.replace(/\/+$/, "").replace(/\/v1$/i, "");
+}
+
+function isOllamaBaseUrl(baseURL: string): boolean {
+  try {
+    return new URL(baseURL).port === "11434";
+  } catch {
+    return false;
+  }
 }
 
 const LEGACY_NOTICE =
@@ -207,6 +381,8 @@ export async function createModel(cfg: ModelConfig): Promise<ResolvedLanguageMod
         name: "custom",
         baseURL: normalizeV1(cfg.baseURL),
         apiKey: cfg.apiKey,
+        fetch: createLlmFetch(),
+        transformRequestBody: (args) => applyOpenAiRequestBody(args),
       })(model) as ResolvedLanguageModel;
   }
 }

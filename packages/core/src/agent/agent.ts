@@ -35,6 +35,32 @@ export type MutationOutcome =
   | { ok: false; status: "partial"; filesChanged: string[]; error: string; traceId: string }
   | { ok: false; status: "failed"; error: string };
 
+/** A generate that never called write_concept / patch_concept / delete_concept. */
+export const MUTATION_NO_WRITE =
+  "Mutation wrote no files. The model did not call write_concept or patch_concept. A text LOG SUMMARY is not a write.";
+
+/**
+ * A completed model turn is success only if a write tool ran.
+ * Text-only replies (fake LOG SUMMARY, conversational ack) are failed.
+ * @param filesChanged Paths recorded by write tools during the turn
+ * @param summary Assistant text from generateText
+ * @param steps Agent step count
+ * @param traceId Saved trace id (success path only)
+ */
+export function finalizeMutationOutcome(
+  filesChanged: ReadonlySet<string>,
+  summary: string,
+  steps: number,
+  traceId: string
+): MutationOutcome {
+  const files = [...filesChanged].sort();
+  if (files.length === 0) {
+    const excerpt = summary.trim() ? ` Assistant text: ${summary.trim().slice(0, 400)}` : "";
+    return { ok: false, status: "failed", error: MUTATION_NO_WRITE + excerpt };
+  }
+  return { ok: true, result: { summary, filesChanged: files, steps, traceId } };
+}
+
 interface ResolvedAgentModel {
   model: LanguageModel;
   modelChain: string[];
@@ -130,6 +156,7 @@ export async function runQuery(
       prompt: question,
       tools: buildReadTools(kb, recorder),
       stopWhen: stepCountIs(MAX_STEPS),
+      maxRetries: 1,
     });
     const trace = recorder.finalize("query", question, result.text, "success", modelChain, sumStepsUsage(result.steps));
     await traceStore(kb).save(trace);
@@ -141,7 +168,10 @@ export async function runQuery(
   }
 }
 
-/** Knowledge add/update — full toolset, low temperature. */
+/**
+ * Knowledge add/update — full toolset, low temperature.
+ * `ok: true` only when a write tool ran. A text-only LOG SUMMARY is `ok: false`.
+ */
 export async function runMutation(
   kb: KnowledgeBase,
   instruction: string,
@@ -161,17 +191,26 @@ export async function runMutation(
       tools: { ...buildReadTools(kb, recorder), ...buildWriteTools(kb, filesChanged, recorder) },
       stopWhen: stepCountIs(MAX_STEPS),
       temperature: 0.2,
+      // A timed-out mutate will not succeed on retry; retries would burn the dream window.
+      maxRetries: 0,
     });
-    const trace = recorder.finalize("mutation", instruction, result.text, "success", modelChain, sumStepsUsage(result.steps));
+    const usage = sumStepsUsage(result.steps);
+    const outcome = finalizeMutationOutcome(
+      filesChanged,
+      result.text,
+      result.steps.length,
+      ""
+    );
+    if (!outcome.ok) {
+      const trace = recorder.finalize("mutation", instruction, outcome.error, "failed", modelChain, usage);
+      await traceStore(kb).save(trace);
+      return outcome;
+    }
+    const trace = recorder.finalize("mutation", instruction, result.text, "success", modelChain, usage);
     await traceStore(kb).save(trace);
     return {
       ok: true,
-      result: {
-        summary: result.text,
-        filesChanged: [...filesChanged].sort(),
-        steps: result.steps.length,
-        traceId: trace.id,
-      },
+      result: { ...outcome.result, traceId: trace.id },
     };
   } catch (err) {
     const files = [...filesChanged].sort();

@@ -3,7 +3,8 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { KnowledgeBase } from "../src/okf/index.js";
-import { duplicateCandidates, oversizedConcepts, runDream } from "../src/agent/dream.js";
+import { dreamHasOwedWork, duplicateCandidates, oversizedConcepts, runDream } from "../src/agent/dream.js";
+import { enqueueInbox, listInbox } from "../src/agent/inbox.js";
 
 let root: string;
 let kb: KnowledgeBase;
@@ -40,6 +41,86 @@ describe("runDream", () => {
     const report = await runDream(kb, {}, runner as never);
     expect(report.ran).toBe(false);
     expect(runner).not.toHaveBeenCalled();
+  });
+
+  it("dreams when the graph is healthy but the inbox has notes, then archives on write", async () => {
+    await kb.writeConcept("/a.md", { type: "T", title: "Alpha topic", description: "first subject" }, "See [B](/b.md).", "add a");
+    await kb.writeConcept("/b.md", { type: "T", title: "Beta subject", description: "second matter" }, "See [A](/a.md).", "add b");
+    const note = await enqueueInbox(kb.bundle.root, "My name is Norm.", "/people/norm.md");
+    const runner = vi.fn(async () => ({
+      ok: true,
+      result: { summary: "added Norm", filesChanged: ["/people/norm.md"], steps: 2, traceId: "t" },
+    }));
+    const report = await runDream(kb, {}, runner as never);
+    expect(report.ran).toBe(true);
+    const instruction = runner.mock.calls[0][1] as unknown as string;
+    expect(instruction).toContain("INBOX");
+    expect(instruction).toContain("My name is Norm.");
+    expect(instruction).toContain('kind="add"');
+    expect(await listInbox(kb.bundle.root)).toEqual([]);
+    expect(note.id).toBeTruthy();
+  });
+
+  it("lets the mail clerk file a hinted add without calling the librarian", async () => {
+    await kb.writeConcept("/a.md", { type: "T", title: "Alpha topic", description: "first subject" }, "See [B](/b.md).", "add a");
+    await kb.writeConcept("/b.md", { type: "T", title: "Beta subject", description: "second matter" }, "See [A](/a.md).", "add b");
+    await enqueueInbox(kb.bundle.root, "Alpha also covers gamma.", "/a.md");
+    const runner = vi.fn();
+    const report = await runDream(kb, {}, runner as never);
+    expect(runner).not.toHaveBeenCalled();
+    expect(report.ran).toBe(false);
+    expect(report.filesChanged).toEqual(["/a.md"]);
+    expect((await kb.readConcept("/a.md")).body).toContain("Alpha also covers gamma.");
+    expect(await listInbox(kb.bundle.root)).toEqual([]);
+  });
+
+  it("leaves inbox notes in place when the dream writes nothing", async () => {
+    await kb.writeConcept("/a.md", { type: "T", title: "Alpha topic", description: "first subject" }, "See [B](/b.md).", "add a");
+    await kb.writeConcept("/b.md", { type: "T", title: "Beta subject", description: "second matter" }, "See [A](/a.md).", "add b");
+    await enqueueInbox(kb.bundle.root, "My name is Norm.");
+    const runner = vi.fn(async () => ({ ok: false, status: "failed", error: "Mutation wrote no files." }));
+    const report = await runDream(kb, {}, runner as never);
+    expect(report.ran).toBe(true);
+    expect(report.ok).toBe(false);
+    expect(await listInbox(kb.bundle.root)).toHaveLength(1);
+  });
+
+  it("reports owed work for leftover inbox or orphans, not a healthy quiet graph", async () => {
+    await kb.writeConcept("/a.md", { type: "T", title: "Alpha topic", description: "first subject" }, "See [B](/b.md).", "add a");
+    await kb.writeConcept("/b.md", { type: "T", title: "Beta subject", description: "second matter" }, "See [A](/a.md).", "add b");
+    expect(await dreamHasOwedWork(kb)).toBe(false);
+    await enqueueInbox(kb.bundle.root, "My name is Norm.");
+    expect(await dreamHasOwedWork(kb)).toBe(true);
+  });
+
+  it("files inbox only when notes are waiting, even if orphans exist", async () => {
+    await kb.writeConcept("/hub.md", { type: "T", title: "Central hub", description: "main entry" }, "core", "add");
+    await kb.writeConcept("/stray.md", { type: "T", title: "Stray note", description: "unconnected detail" }, "alone", "add");
+    await enqueueInbox(kb.bundle.root, "My name is Norm.");
+    const runner = vi.fn(async () => ({
+      ok: true,
+      result: { summary: "filed inbox", filesChanged: ["/people/norm.md"], steps: 2, traceId: "t" },
+    }));
+    await runDream(kb, {}, runner as never);
+    const instruction = runner.mock.calls[0][1] as unknown as string;
+    expect(instruction).toContain("INBOX");
+    expect(instruction).not.toContain("ORPHANED CONCEPTS");
+  });
+
+  it("feeds kind=update inbox notes into the dream instruction", async () => {
+    await kb.writeConcept("/a.md", { type: "T", title: "Alpha topic", description: "first subject" }, "See [B](/b.md).", "add a");
+    await kb.writeConcept("/b.md", { type: "T", title: "Beta subject", description: "second matter" }, "See [A](/a.md).", "add b");
+    await enqueueInbox(kb.bundle.root, "Rename Alpha topic to Alpha overview.", undefined, "update");
+    const runner = vi.fn(async () => ({
+      ok: true,
+      result: { summary: "patched a", filesChanged: ["/a.md"], steps: 2, traceId: "t" },
+    }));
+    await runDream(kb, {}, runner as never);
+    const instruction = runner.mock.calls[0][1] as unknown as string;
+    expect(instruction).toContain('kind="update"');
+    expect(instruction).toContain("Rename Alpha topic to Alpha overview.");
+    expect(instruction).toContain("append_body");
+    expect(await listInbox(kb.bundle.root)).toEqual([]);
   });
 
   it("dreams when there are orphans, feeding them into the instruction", async () => {

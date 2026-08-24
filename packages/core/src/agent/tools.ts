@@ -86,7 +86,7 @@ export function buildWriteTools(kb: KnowledgeBase, filesChanged: Set<string>, tr
   return {
     write_concept: tool({
       description:
-        "Create a new concept or fully overwrite an existing one. Frontmatter must include a non-empty 'type'. index.md and log.md maintenance is automatic — never write those.",
+        "Create a NEW concept only. Refuses if the path already exists — then read_concept and patch_concept (append_body, replace_text, replace_section, or frontmatter merge). Never use this to edit. index.md and log.md are automatic — never write those.",
       inputSchema: z.object({
         path: conceptPath,
         frontmatter: frontmatterSchema,
@@ -94,6 +94,14 @@ export function buildWriteTools(kb: KnowledgeBase, filesChanged: Set<string>, tr
         log_summary: logSummary,
       }),
       execute: async ({ path, frontmatter, body, log_summary }) => {
+        if (await kb.bundle.exists(path)) {
+          return {
+            error:
+              `Refused: ${path} already exists. write_concept is create-only. ` +
+              `read_concept, then patch_concept: append_body to add prose, replace_text ` +
+              `for a unique substring, replace_section for a '# Heading', or merge frontmatter.`,
+          };
+        }
         const c = await kb.writeConcept(path, frontmatter, body, log_summary);
         filesChanged.add(c.path);
         recordHotWrite(c.path);
@@ -103,37 +111,44 @@ export function buildWriteTools(kb: KnowledgeBase, filesChanged: Set<string>, tr
     }),
     patch_concept: tool({
       description:
-        "Targeted update of an existing concept: merge frontmatter keys (null deletes a key) and/or replace one top-level '# Section' body section. Prefer this over write_concept for small edits.",
+        "Surgical update of an existing concept. Merge frontmatter (null deletes a key). Body: append_body (add prose, like >>), replace_text (exactly one unique substring), or replace_section (one top-level '# Heading', created if missing). At most one body operation. Does not overwrite the file.",
       inputSchema: z.object({
         path: conceptPath,
         frontmatter: z
           .record(z.unknown())
           .optional()
           .describe("Frontmatter keys to merge; set a key to null to remove it"),
+        append_body: z
+          .string()
+          .optional()
+          .describe("Append a prose paragraph to the end of the body. Existing text is kept."),
+        replace_text: z
+          .object({
+            from: z.string().min(1).describe("Unique substring already in the body"),
+            to: z.string().describe("Replacement (empty string deletes the substring)"),
+          })
+          .optional(),
         replace_section: z
           .object({
             heading: z
               .string()
               .min(1)
-              .describe("Top-level heading name, e.g. 'Schema'. Must be non-empty — to replace the whole body use replace_body instead."),
+              .describe("Top-level heading name, e.g. 'Schema'. Must be non-empty."),
             content: z.string().describe("New content for that section"),
           })
           .optional(),
-        replace_body: z
-          .string()
-          .optional()
-          .describe("Replace the entire markdown body (frontmatter untouched). Use for restructuring; prefer replace_section for targeted edits."),
         log_summary: logSummary,
       }),
-      execute: async ({ path, frontmatter, replace_section, replace_body, log_summary }) => {
+      execute: async ({ path, frontmatter, append_body, replace_text, replace_section, log_summary }) => {
         const c = await kb.patchConcept(
           path,
           {
             frontmatter,
+            appendBody: append_body,
+            replaceText: replace_text,
             replaceSection: replace_section
               ? { heading: replace_section.heading, content: replace_section.content }
               : undefined,
-            replaceBody: replace_body,
           },
           log_summary
         );

@@ -1,9 +1,16 @@
 import type { KnowledgeBase } from "../okf/index.js";
 import type { GraphNode } from "../okf/graph.js";
 import { runMutation, type AgentOptions } from "./agent.js";
+import { archiveInbox, formatInboxSignal, listInbox } from "./inbox.js";
+import { runClerk } from "./clerk.js";
 
 export interface DreamReport {
   ran: boolean;
+  /**
+   * False when the librarian mutation failed. Undefined when the dream was
+   * skipped (`ran=false`).
+   */
+  ok?: boolean;
   /** Why the dream was skipped (when ran=false). */
   reason?: string;
   summary?: string;
@@ -29,61 +36,79 @@ export async function runDream(
   // Injectable for tests.
   runner: typeof runMutation = runMutation
 ): Promise<DreamReport> {
-  const [lint, graph, log, fat] = await Promise.all([
-    kb.lint(),
-    kb.graph(),
-    kb.readLog(),
-    oversizedConcepts(kb),
-  ]);
-  const dupes = duplicateCandidates(graph.nodes);
-  const insightsEnabled = process.env.DREAM_INSIGHTS !== "false";
+  const queued = await listInbox(kb.bundle.root);
+  const clerk = queued.length > 0 ? await runClerk(kb, queued) : { filed: [], skipped: [], filesChanged: [] };
+  const inbox = await listInbox(kb.bundle.root);
 
   const signals: string[] = [];
 
-  if (lint.orphans.length > 0) {
-    signals.push(
-      `ORPHANED CONCEPTS (nothing links to them). Read each and wire it into genuinely ` +
-        `related concepts; if it relates to nothing, leave it alone:\n` +
-        lint.orphans.map((o) => `- ${o.path}${o.title ? ` (${o.title})` : ""}`).join("\n")
-    );
-  }
-  if (lint.brokenLinks.length > 0) {
-    signals.push(
-      `BROKEN LINKS (target missing). Fix the path if the target moved, remove the link if it is gone:\n` +
-        lint.brokenLinks.map((b) => `- ${b.path} → ${b.target}`).join("\n")
-    );
-  }
-  if (dupes.length > 0) {
-    signals.push(
-      `LIKELY DUPLICATES (title/description similarity). Read each pair; if they cover the ` +
-        `same thing, merge the content into the better-placed concept, update anything that ` +
-        `linked to the removed one, and delete the duplicate (deletion IS authorized for true ` +
-        `duplicates after merging). If they are genuinely distinct, cross-link them instead:\n` +
-        dupes.map((d) => `- ${d.a} ↔ ${d.b}`).join("\n")
-    );
-  }
-  if (fat.length > 0) {
-    signals.push(
-      `OVERSIZED CONCEPTS (grown too large through repeated enrichment). For each: if the ` +
-        `body contains genuinely separable topics, extract each into its OWN concept (proper ` +
-        `type/title/description, back-linked per the rules), then rewrite the ORIGINAL file ` +
-        `as a hub — a short summary that links to every extracted concept. NEVER delete or ` +
-        `rename the original path; other concepts link to it. If the content is one ` +
-        `indivisible topic, leave it alone:\n` +
-        fat.map((f) => `- ${f.path} (${f.chars} chars, ${f.sections} sections)`).join("\n")
-    );
-  }
-  if (insightsEnabled && log.length >= 5) {
-    signals.push(
-      `CONSOLIDATION (optional). Review the recent activity below. If several concepts now ` +
-        `describe one theme that has no overview concept, create ONE overview concept that ` +
-        `summarizes and links them (and back-link per the rules). If nothing meaningful ` +
-        `emerges, skip this — do not force an insight.\n` +
-        log.slice(0, 10).map((e) => `- ${e.date} ${e.action}: ${e.summary}`).join("\n")
-    );
+  if (inbox.length > 0) {
+    // One generate cannot file inbox and repair the graph before the HTTP
+    // timeout. Graph health waits for a later dream.
+    signals.push(formatInboxSignal(inbox));
+  } else {
+    const [lint, graph, log, fat] = await Promise.all([
+      kb.lint(),
+      kb.graph(),
+      kb.readLog(),
+      oversizedConcepts(kb),
+    ]);
+    const dupes = duplicateCandidates(graph.nodes);
+    const insightsEnabled = process.env.DREAM_INSIGHTS !== "false";
+
+    if (lint.orphans.length > 0) {
+      signals.push(
+        `ORPHANED CONCEPTS (nothing links to them). Read each and wire it into genuinely ` +
+          `related concepts; if it relates to nothing, leave it alone:\n` +
+          lint.orphans.map((o) => `- ${o.path}${o.title ? ` (${o.title})` : ""}`).join("\n")
+      );
+    }
+    if (lint.brokenLinks.length > 0) {
+      signals.push(
+        `BROKEN LINKS (target missing). Fix the path if the target moved, remove the link if it is gone:\n` +
+          lint.brokenLinks.map((b) => `- ${b.path} → ${b.target}`).join("\n")
+      );
+    }
+    if (dupes.length > 0) {
+      signals.push(
+        `LIKELY DUPLICATES (title/description similarity). Read each pair; if they cover the ` +
+          `same thing, merge the content into the better-placed concept, update anything that ` +
+          `linked to the removed one, and delete the duplicate (deletion IS authorized for true ` +
+          `duplicates after merging). If they are genuinely distinct, cross-link them instead:\n` +
+          dupes.map((d) => `- ${d.a} ↔ ${d.b}`).join("\n")
+      );
+    }
+    if (fat.length > 0) {
+      signals.push(
+        `OVERSIZED CONCEPTS (grown too large through repeated enrichment). For each: if the ` +
+          `body contains genuinely separable topics, extract each into its OWN concept (proper ` +
+          `type/title/description, back-linked per the rules), then rewrite the ORIGINAL file ` +
+          `as a hub — a short summary that links to every extracted concept. NEVER delete or ` +
+          `rename the original path; other concepts link to it. If the content is one ` +
+          `indivisible topic, leave it alone:\n` +
+          fat.map((f) => `- ${f.path} (${f.chars} chars, ${f.sections} sections)`).join("\n")
+      );
+    }
+    if (insightsEnabled && log.length >= 5) {
+      signals.push(
+        `CONSOLIDATION (optional). Review the recent activity below. If several concepts now ` +
+          `describe one theme that has no overview concept, create ONE overview concept that ` +
+          `summarizes and links them (and back-link per the rules). If nothing meaningful ` +
+          `emerges, skip this — do not force an insight.\n` +
+          log.slice(0, 10).map((e) => `- ${e.date} ${e.action}: ${e.summary}`).join("\n")
+      );
+    }
   }
 
   if (signals.length === 0) {
+    if (clerk.filed.length > 0) {
+      return {
+        ran: false,
+        reason: `mail clerk filed ${clerk.filed.length} note(s); nothing left for the librarian`,
+        filesChanged: clerk.filesChanged,
+        summary: `Mail clerk appended ${clerk.filesChanged.length} concept(s).`,
+      };
+    }
     return { ran: false, reason: "memory healthy — nothing to consolidate" };
   }
 
@@ -94,7 +119,29 @@ export async function runDream(
     `justified edits over sweeping rewrites. Summarize exactly what changed.`;
 
   const result = await runner(kb, `${instruction}`, options);
-  return { ran: true, ...normalizeMutation(result) };
+  const normalized = normalizeMutation(result);
+  if (inbox.length > 0 && normalized.filesChanged.length > 0) {
+    await archiveInbox(
+      kb.bundle.root,
+      inbox.map((n) => n.id)
+    );
+  }
+  const filesChanged = [...new Set([...clerk.filesChanged, ...normalized.filesChanged])];
+  return { ran: true, ok: normalized.ok, summary: normalized.summary, filesChanged };
+}
+
+/**
+ * True when a dream would do more than skip: leftover inbox, orphans, or
+ * broken links. Stacks uses this to catch up after a restart instead of
+ * waiting a full DREAM_INTERVAL.
+ * @param kb Bundle
+ * @returns whether owed work is sitting in the bundle
+ */
+export async function dreamHasOwedWork(kb: KnowledgeBase): Promise<boolean> {
+  const queued = await listInbox(kb.bundle.root);
+  if (queued.length > 0) return true;
+  const lint = await kb.lint();
+  return lint.orphans.length > 0 || lint.brokenLinks.length > 0;
 }
 
 /**
@@ -102,22 +149,23 @@ export async function runDream(
  * MutationOutcome union — accept both so this file needs no edits (and no
  * conflicts) whichever lands first.
  */
-function normalizeMutation(result: unknown): { summary: string; filesChanged: string[] } {
+function normalizeMutation(result: unknown): { ok: boolean; summary: string; filesChanged: string[] } {
   const r = result as Record<string, unknown>;
   if (r && typeof r === "object" && "ok" in r) {
     // MutationOutcome shape.
     if (r.ok === true) {
       const inner = r.result as { summary: string; filesChanged: string[] };
-      return { summary: inner.summary, filesChanged: inner.filesChanged };
+      return { ok: true, summary: inner.summary, filesChanged: inner.filesChanged };
     }
     return {
+      ok: false,
       summary: `dream run failed: ${String(r.error ?? "unknown error")}`,
       filesChanged: Array.isArray(r.filesChanged) ? (r.filesChanged as string[]) : [],
     };
   }
   // MutationResult shape.
   const m = r as { summary?: string; filesChanged?: string[] };
-  return { summary: m.summary ?? "", filesChanged: m.filesChanged ?? [] };
+  return { ok: true, summary: m.summary ?? "", filesChanged: m.filesChanged ?? [] };
 }
 
 export interface OversizedConcept {

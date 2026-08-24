@@ -13,6 +13,7 @@ export class BundleError extends Error {
       | "NOT_FOUND"
       | "INVALID_FRONTMATTER"
       | "NOT_MARKDOWN"
+      | "INVALID_PATCH"
   ) {
     super(message);
     this.name = "BundleError";
@@ -122,8 +123,9 @@ export class Bundle {
   }
 
   /**
-   * Targeted update: merge frontmatter keys (null deletes a key) and/or
-   * replace the content under one top-level "# Section" heading.
+   * Targeted update: merge frontmatter keys (null deletes a key) and at most
+   * one body operation — replace one `# Section`, append prose, swap a unique
+   * substring, or replace the whole body.
    */
   async patchConcept(
     bundlePath: string,
@@ -131,6 +133,8 @@ export class Bundle {
       frontmatter?: Record<string, unknown>;
       replaceSection?: { heading: string; content: string };
       replaceBody?: string;
+      appendBody?: string;
+      replaceText?: { from: string; to: string };
     }
   ): Promise<Concept> {
     const existing = await this.readConcept(bundlePath);
@@ -141,9 +145,26 @@ export class Bundle {
         else fm[k] = v;
       }
     }
-    let body = changes.replaceBody ?? existing.body;
-    if (changes.replaceSection) {
+    const bodyOps = [
+      changes.replaceBody != null,
+      changes.replaceSection != null,
+      changes.appendBody != null,
+      changes.replaceText != null,
+    ].filter(Boolean).length;
+    if (bodyOps > 1) {
+      throw new BundleError(
+        "patchConcept accepts at most one body operation (replaceSection, appendBody, replaceText, or replaceBody)",
+        "INVALID_PATCH"
+      );
+    }
+    let body = existing.body;
+    if (changes.replaceBody != null) body = changes.replaceBody;
+    else if (changes.replaceSection) {
       body = replaceSection(body, changes.replaceSection.heading, changes.replaceSection.content);
+    } else if (changes.appendBody != null) {
+      body = appendParagraph(body, changes.appendBody);
+    } else if (changes.replaceText) {
+      body = replaceUnique(body, changes.replaceText.from, changes.replaceText.to);
     }
     return this.writeConcept(existing.path, fm, body);
   }
@@ -268,4 +289,43 @@ export function replaceSection(body: string, heading: string, content: string): 
   const before = lines.slice(0, start + 1).join("\n");
   const after = lines.slice(end).join("\n");
   return `${before}\n\n${content.trim()}\n${after ? "\n" + after : ""}`;
+}
+
+/**
+ * Append a prose paragraph to a markdown body (`>>`).
+ * @param body Existing concept body
+ * @param extra Paragraph to append
+ * @returns Body with extra after a blank line
+ */
+export function appendParagraph(body: string, extra: string): string {
+  const add = extra.trim();
+  if (!add) {
+    throw new BundleError("appendBody is empty", "INVALID_PATCH");
+  }
+  const base = body.trimEnd();
+  return base.length === 0 ? `${add}\n` : `${base}\n\n${add}\n`;
+}
+
+/**
+ * Replace exactly one occurrence of `from`. Zero or several matches fail.
+ * @param body Existing concept body
+ * @param from Unique substring already in the body
+ * @param to Replacement (may be empty)
+ * @returns Body with the single substitution applied
+ */
+export function replaceUnique(body: string, from: string, to: string): string {
+  if (!from) {
+    throw new BundleError("replaceText.from is empty", "INVALID_PATCH");
+  }
+  const parts = body.split(from);
+  if (parts.length === 1) {
+    throw new BundleError("replaceText.from was not found in the body", "INVALID_PATCH");
+  }
+  if (parts.length > 2) {
+    throw new BundleError(
+      `replaceText.from matched ${parts.length - 1} times; it must be unique`,
+      "INVALID_PATCH"
+    );
+  }
+  return parts[0] + to + parts[1];
 }

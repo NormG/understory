@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { discoverLlamaCppModel, resolveFallbackConfig, resolveModelConfig } from "../src/providers/index.js";
+import { discoverLlamaCppModel, resolveFallbackConfig, resolveModelConfig, resolveReasoningEffort, applyReasoningEffort, applyOllamaKeepAlive, applyOpenAiRequestBody, warmupOllamaModel, resolveLlmFetchTimeoutMs, DEFAULT_LLM_FETCH_TIMEOUT_MS } from "../src/providers/index.js";
 import { isRetryableError, withFallback } from "../src/providers/fallback.js";
 
 function jsonResponse(body: unknown) {
@@ -314,6 +314,145 @@ describe("isRetryableError", () => {
     expect(isRetryableError({ cause: { cause: { code: "ECONNRESET" } } })).toBe(true);
     // isRetryable: false should NOT trigger
     expect(isRetryableError({ isRetryable: false, message: "some error" })).toBe(false);
+  });
+});
+
+describe("resolveReasoningEffort", () => {
+  it("defaults to none so Ollama Qwen3 does not think", () => {
+    expect(resolveReasoningEffort(env({}))).toBe("none");
+    expect(resolveReasoningEffort(env({ LLM_REASONING_EFFORT: "" }))).toBe("none");
+  });
+
+  it("omits the field when set to default", () => {
+    expect(resolveReasoningEffort(env({ LLM_REASONING_EFFORT: "default" }))).toBeUndefined();
+  });
+
+  it("passes through a valid effort", () => {
+    expect(resolveReasoningEffort(env({ LLM_REASONING_EFFORT: "low" }))).toBe("low");
+  });
+
+  it("rejects an unknown effort at config time", () => {
+    expect(() => resolveReasoningEffort(env({ LLM_REASONING_EFFORT: "think" }))).toThrow(
+      /LLM_REASONING_EFFORT/
+    );
+  });
+});
+
+describe("applyReasoningEffort", () => {
+  it("injects reasoning_effort when absent", () => {
+    expect(applyReasoningEffort({ model: "qwen" }, env({}))).toEqual({
+      model: "qwen",
+      reasoning_effort: "none",
+    });
+  });
+
+  it("does not overwrite a per-request effort", () => {
+    expect(
+      applyReasoningEffort({ reasoning_effort: "high" }, env({ LLM_REASONING_EFFORT: "none" }))
+    ).toEqual({ reasoning_effort: "high" });
+  });
+
+  it("leaves the body unchanged when effort is omitted", () => {
+    expect(applyReasoningEffort({ model: "qwen" }, env({ LLM_REASONING_EFFORT: "default" }))).toEqual({
+      model: "qwen",
+    });
+  });
+});
+
+describe("applyOllamaKeepAlive", () => {
+  it("pins the model with keep_alive -1 by default", () => {
+    expect(applyOllamaKeepAlive({ model: "qwen" }, env({}))).toEqual({
+      model: "qwen",
+      keep_alive: -1,
+    });
+  });
+
+  it("omits keep_alive when LLM_KEEP_ALIVE is 0", () => {
+    expect(applyOllamaKeepAlive({ model: "qwen" }, env({ LLM_KEEP_ALIVE: "0" }))).toEqual({
+      model: "qwen",
+    });
+  });
+
+  it("does not overwrite a per-request keep_alive", () => {
+    expect(applyOllamaKeepAlive({ keep_alive: "5m" }, env({}))).toEqual({ keep_alive: "5m" });
+  });
+});
+
+describe("applyOpenAiRequestBody", () => {
+  it("applies both reasoning_effort and keep_alive", () => {
+    expect(applyOpenAiRequestBody({ model: "qwen" }, env({}))).toEqual({
+      model: "qwen",
+      reasoning_effort: "none",
+      keep_alive: -1,
+    });
+  });
+});
+
+describe("warmupOllamaModel", () => {
+  beforeEach(() => {
+    vi.stubGlobal("fetch", vi.fn());
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("pins via /api/generate with num_predict 0 and keep_alive -1", async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(new Response("{}", { status: 200 }));
+    await expect(
+      warmupOllamaModel(
+        env({
+          LLM_API_BASE_URL: "http://127.0.0.1:11434/v1",
+          LLM_MODEL: "qwen3-14b-ctx8k",
+        })
+      )
+    ).resolves.toBe(true);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    const [url, init] = vi.mocked(fetch).mock.calls[0] as [string, RequestInit];
+    expect(url).toBe("http://127.0.0.1:11434/api/generate");
+    expect(JSON.parse(String(init.body))).toEqual({
+      model: "qwen3-14b-ctx8k",
+      prompt: "",
+      stream: false,
+      options: { num_predict: 0 },
+      keep_alive: -1,
+    });
+  });
+
+  it("skips when the base URL is not Ollama", async () => {
+    await expect(
+      warmupOllamaModel(env({ LLM_API_BASE_URL: "http://127.0.0.1:8080/v1", LLM_MODEL: "qwen" }))
+    ).resolves.toBe(false);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("throws when Ollama rejects the pin", async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(new Response("nope", { status: 500 }));
+    await expect(
+      warmupOllamaModel(
+        env({
+          LLM_API_BASE_URL: "http://127.0.0.1:11434/v1",
+          LLM_MODEL: "qwen3-14b-ctx8k",
+        })
+      )
+    ).rejects.toThrow("Ollama warmup failed: 500");
+  });
+});
+
+describe("resolveLlmFetchTimeoutMs", () => {
+  it("defaults to 20 minutes", () => {
+    expect(resolveLlmFetchTimeoutMs(env({}))).toBe(DEFAULT_LLM_FETCH_TIMEOUT_MS);
+    expect(resolveLlmFetchTimeoutMs(env({ LLM_FETCH_TIMEOUT_MS: "" }))).toBe(DEFAULT_LLM_FETCH_TIMEOUT_MS);
+  });
+
+  it("accepts an override in milliseconds", () => {
+    expect(resolveLlmFetchTimeoutMs(env({ LLM_FETCH_TIMEOUT_MS: "900000" }))).toBe(900_000);
+  });
+
+  it("rejects values under one minute", () => {
+    expect(() => resolveLlmFetchTimeoutMs(env({ LLM_FETCH_TIMEOUT_MS: "5000" }))).toThrow(
+      /LLM_FETCH_TIMEOUT_MS/
+    );
   });
 });
 

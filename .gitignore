@@ -6,3 +6,6 @@ dist/
 .DS_Store
 coverage/
 demo-bundle/
+
+# Editor-installed agent skills (do not commit)
+.cursor/skills/

@@ -142,6 +142,40 @@ describe("patch", () => {
     expect(patched.body).toContain("intro text");
   });
 
+  it("appends a paragraph without dropping existing prose", async () => {
+    await kb.writeConcept("/doc.md", { type: "T", title: "Doc" }, "keep me", "add");
+    const patched = await kb.patchConcept("/doc.md", { appendBody: "new fact" }, "Appended a fact.");
+    expect(patched.body).toContain("keep me");
+    expect(patched.body).toContain("new fact");
+  });
+
+  it("replaces a unique substring and refuses a non-unique one", async () => {
+    await kb.writeConcept(
+      "/doc.md",
+      { type: "T", title: "Doc" },
+      "alpha lives here.\nbeta lives here.\ngamma lives here.",
+      "add"
+    );
+    await expect(
+      kb.patchConcept("/doc.md", { replaceText: { from: "lives here.", to: "x" } }, "bad")
+    ).rejects.toMatchObject({ code: "INVALID_PATCH" });
+    const patched = await kb.patchConcept(
+      "/doc.md",
+      { replaceText: { from: "alpha lives here.", to: "alpha moved." } },
+      "Corrected alpha."
+    );
+    expect(patched.body).toContain("alpha moved.");
+    expect(patched.body).toContain("beta lives here.");
+    expect(patched.body).not.toContain("alpha lives here.");
+  });
+
+  it("refuses two body operations in one patch", async () => {
+    await kb.writeConcept("/doc.md", { type: "T", title: "Doc" }, "keep", "add");
+    await expect(
+      kb.patchConcept("/doc.md", { appendBody: "x", replaceText: { from: "keep", to: "y" } }, "bad")
+    ).rejects.toMatchObject({ code: "INVALID_PATCH" });
+  });
+
   it("appends the section when the heading is absent", () => {
     const out = replaceSection("just a body", "Citations", "[1] [X](https://x.com)");
     expect(out).toContain("# Citations");
@@ -268,6 +302,16 @@ describe("mutation serialization", () => {
     const tree = await kb.listTree();
     const concepts = tree.children!.filter((c) => c.kind === "concept");
     expect(concepts.length).toBe(8);
+  });
+
+  it("serializes writes from two KnowledgeBase instances via the bundle lock", async () => {
+    const other = new KnowledgeBase(root);
+    await Promise.all([
+      kb.writeConcept("/lock-a.md", { type: "T", title: "A" }, "aaa", "Added A."),
+      other.writeConcept("/lock-b.md", { type: "T", title: "B" }, "bbb", "Added B."),
+    ]);
+    expect((await kb.readConcept("/lock-a.md")).body).toContain("aaa");
+    expect((await kb.readConcept("/lock-b.md")).body).toContain("bbb");
   });
 });
 

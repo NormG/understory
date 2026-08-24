@@ -1,6 +1,7 @@
 import path from "node:path";
 import { simpleGit, type SimpleGit } from "simple-git";
 import { Bundle } from "./bundle.js";
+import { withBundleLock } from "./bundle-lock.js";
 import { pruneEmptyDirs, regenerateIndexChain } from "./indexer.js";
 import { appendLog, readLog } from "./logger.js";
 import { searchBundle, listTypes, type SearchOptions } from "./search.js";
@@ -110,7 +111,8 @@ export class KnowledgeBase {
   }
 
   private enqueue<T>(fn: () => Promise<T>): Promise<T> {
-    const next = this.mutationQueue.then(fn, fn);
+    const run = () => withBundleLock(this.bundle.root, fn);
+    const next = this.mutationQueue.then(run, run);
     this.mutationQueue = next.catch(() => {});
     return next;
   }
