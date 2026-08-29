@@ -10,6 +10,8 @@ export interface InboxNote {
   kind: InboxKind;
   content: string;
   suggestedPath?: string;
+  /** File into `/.private/` via the clerk. Dream must not see these notes. */
+  private?: boolean;
 }
 
 function normalizeKind(raw: unknown): InboxKind {
@@ -46,7 +48,8 @@ export async function enqueueInbox(
   bundleRoot: string,
   content: string,
   suggestedPath?: string,
-  kind: InboxKind = "add"
+  kind: InboxKind = "add",
+  flags?: { private?: boolean }
 ): Promise<InboxNote> {
   const trimmed = content.trim();
   if (!trimmed) throw new Error("inbox content is empty");
@@ -56,6 +59,7 @@ export async function enqueueInbox(
     kind,
     content: trimmed,
     ...(suggestedPath ? { suggestedPath } : {}),
+    ...(flags?.private ? { private: true } : {}),
   };
   const dir = inboxDir(bundleRoot);
   await fs.mkdir(dir, { recursive: true });
@@ -80,7 +84,11 @@ export async function listInbox(bundleRoot: string, limit = MAX_NOTES_PER_DREAM)
     try {
       const raw = JSON.parse(await fs.readFile(path.join(inboxDir(bundleRoot), f), "utf-8")) as InboxNote;
       if (raw && typeof raw.id === "string" && typeof raw.content === "string") {
-        notes.push({ ...raw, kind: normalizeKind(raw.kind) });
+        notes.push({
+          ...raw,
+          kind: normalizeKind(raw.kind),
+          ...(raw.private === true ? { private: true } : {}),
+        });
       }
     } catch {
       // Skip unreadable notes; they stay on disk for a human.

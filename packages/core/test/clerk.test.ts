@@ -51,6 +51,21 @@ describe("runClerk", () => {
     expect((await kb.readConcept("/people/norm.md")).body).toContain("Norm operates the librarian.");
   });
 
+  it("files a private note into /.private without leaving it for the dream", async () => {
+    const note = await enqueueInbox(root, "box-secret", "/people/norm.md", "add", { private: true });
+    const report = await runClerk(kb, [note]);
+    expect(report.filed).toEqual([note.id]);
+    expect(report.filesChanged).toEqual(["/.private/people/norm.md"]);
+    expect(await listInbox(root)).toEqual([]);
+    const hidden = await kb.readConcept("/.private/people/norm.md", { includePrivate: true });
+    expect(hidden.body).toContain("box-secret");
+    const publicBody = (await kb.readConcept("/people/norm.md")).body;
+    expect(publicBody).not.toContain("box-secret");
+    const log = await fs.readFile(path.join(root, "log.md"), "utf-8");
+    expect(log).toContain("Filed a private inbox note.");
+    expect(log).not.toContain("box-secret");
+  });
+
   it("archives a duplicate add without appending twice", async () => {
     const first = await enqueueInbox(root, "The user of this memory is Norm.", "/people/norm.md");
     await runClerk(kb, [first]);

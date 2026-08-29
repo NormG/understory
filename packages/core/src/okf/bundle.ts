@@ -1,8 +1,14 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { parseDoc, serializeDoc, hasNonEmptyType } from "./frontmatter.js";
+import { isPrivatePath, PRIVATE_DIR } from "./private-box.js";
 import { RESERVED_FILENAMES } from "./types.js";
 import type { Concept, ConceptFrontmatter, TreeNode } from "./types.js";
+
+export interface WalkOptions {
+  /** Include the `.private/` tree. Default false — public desk never sees it. */
+  includePrivate?: boolean;
+}
 
 export class BundleError extends Error {
   constructor(
@@ -14,6 +20,7 @@ export class BundleError extends Error {
       | "INVALID_FRONTMATTER"
       | "NOT_MARKDOWN"
       | "INVALID_PATCH"
+      | "PRIVATE_LOCKED"
   ) {
     super(message);
     this.name = "BundleError";
@@ -77,8 +84,11 @@ export class Bundle {
     }
   }
 
-  async readConcept(bundlePath: string): Promise<Concept> {
+  async readConcept(bundlePath: string, options: WalkOptions = {}): Promise<Concept> {
     const canonical = this.toBundlePath(bundlePath);
+    if (isPrivatePath(canonical) && !options.includePrivate) {
+      throw new BundleError("Locked.", "PRIVATE_LOCKED");
+    }
     const abs = this.resolve(canonical);
     let raw: string;
     try {
@@ -181,13 +191,17 @@ export class Bundle {
   }
 
   /** All concept files (recursive), as bundle-relative paths. */
-  async listConceptPaths(dir = "/"): Promise<string[]> {
+  async listConceptPaths(dir = "/", options: WalkOptions = {}): Promise<string[]> {
     const out: string[] = [];
-    await this.walk(this.resolve(dir), (abs, name) => {
-      if (name.endsWith(".md") && !RESERVED_FILENAMES.has(name)) {
-        out.push(this.toBundlePath(abs));
-      }
-    });
+    await this.walk(
+      this.resolve(dir),
+      (abs, name) => {
+        if (name.endsWith(".md") && !RESERVED_FILENAMES.has(name)) {
+          out.push(this.toBundlePath(abs));
+        }
+      },
+      options
+    );
     return out.sort();
   }
 
@@ -201,7 +215,7 @@ export class Bundle {
       .sort();
   }
 
-  async listTree(dir = "/"): Promise<TreeNode> {
+  async listTree(dir = "/", options: WalkOptions = {}): Promise<TreeNode> {
     const abs = this.resolve(dir);
     const name = abs === this.root ? "/" : path.basename(abs);
     const node: TreeNode = {
@@ -212,10 +226,11 @@ export class Bundle {
     };
     const entries = await fs.readdir(abs, { withFileTypes: true });
     for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
-      if (entry.name.startsWith(".")) continue;
+      const allowPrivateDir = options.includePrivate && entry.name === PRIVATE_DIR;
+      if (entry.name.startsWith(".") && !allowPrivateDir) continue;
       const childAbs = path.join(abs, entry.name);
       if (entry.isDirectory()) {
-        node.children!.push(await this.listTree(this.toBundlePath(childAbs)));
+        node.children!.push(await this.listTree(this.toBundlePath(childAbs), options));
       } else if (entry.name.endsWith(".md")) {
         if (RESERVED_FILENAMES.has(entry.name)) {
           node.children!.push({
@@ -250,7 +265,8 @@ export class Bundle {
 
   private async walk(
     absDir: string,
-    visit: (absPath: string, name: string) => void
+    visit: (absPath: string, name: string) => void,
+    options: WalkOptions = {}
   ): Promise<void> {
     let entries;
     try {
@@ -259,9 +275,10 @@ export class Bundle {
       return;
     }
     for (const entry of entries) {
-      if (entry.name.startsWith(".")) continue;
+      const allowPrivateDir = options.includePrivate && entry.name === PRIVATE_DIR;
+      if (entry.name.startsWith(".") && !allowPrivateDir) continue;
       const child = path.join(absDir, entry.name);
-      if (entry.isDirectory()) await this.walk(child, visit);
+      if (entry.isDirectory()) await this.walk(child, visit, options);
       else visit(child, entry.name);
     }
   }

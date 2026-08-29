@@ -15,6 +15,8 @@ const MAX_STEPS = 12;
 
 export interface AgentOptions {
   model?: string;
+  /** Unlock `/.private/` for this query only. Dreams and mutations stay locked. */
+  includePrivate?: boolean;
 }
 
 export interface QueryResult {
@@ -66,9 +68,16 @@ interface ResolvedAgentModel {
   modelChain: string[];
 }
 
-async function promptContext(kb: KnowledgeBase, mode: "query" | "mutate" | "chat") {
-  const [types, tree] = await Promise.all([kb.listTypes(), kb.listTree()]);
-  return { existingTypes: types, treeSummary: formatTree(tree), mode };
+async function promptContext(
+  kb: KnowledgeBase,
+  mode: "query" | "mutate" | "chat",
+  includePrivate = false
+) {
+  const [types, tree] = await Promise.all([
+    kb.listTypes({ includePrivate }),
+    kb.listTree({ includePrivate }),
+  ]);
+  return { existingTypes: types, treeSummary: formatTree(tree), mode, includePrivate };
 }
 
 async function resolveAgentModel(
@@ -144,7 +153,8 @@ export async function runQuery(
   question: string,
   options: AgentOptions = {}
 ): Promise<QueryResult> {
-  const ctx = await promptContext(kb, "query");
+  const includePrivate = options.includePrivate === true;
+  const ctx = await promptContext(kb, "query", includePrivate);
   const recorder = new TraceRecorder();
   let modelChain: string[] = [];
   try {
@@ -154,7 +164,7 @@ export async function runQuery(
       model: resolved.model,
       system: buildSystemPrompt(ctx),
       prompt: question,
-      tools: buildReadTools(kb, recorder),
+      tools: buildReadTools(kb, recorder, { includePrivate }),
       stopWhen: stepCountIs(MAX_STEPS),
       maxRetries: 1,
     });

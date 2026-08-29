@@ -122,6 +122,10 @@ Providers are configured through `LLM_API_BASE_URL`, `LLM_API_KEY`, `LLM_API_FOR
 
 `UNDERSTORY_ROLE` (default `all`) can split one deployment into three processes: **desk** (HTTP/MCP queries), **clerk** (drain `.inbox/` with no LLM), and **stacks** (background dreams). `GET /health` reports whether stacks is dreaming (`librarian: awake|napping`).
 
+### Private box
+
+Concepts under `/.private/` are skipped by the public walk (same as other dot-directories). `memory_query` and `memory_add` take an optional `private_key`. It must match `UNDERSTORY_PRIVATE_BOX_KEY` on the server. Wrong or missing key returns `Locked.` and does not enqueue. A valid key lets the clerk file into `/.private/` with no LLM; the stacks dream never sees those inbox notes and never searches the box. Do not put the live key in git. Live bundles that are themselves git repos should gitignore `.private/`.
+
 ### llama.cpp
 
 ```bash

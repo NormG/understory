@@ -1,6 +1,7 @@
 import type { KnowledgeBase } from "../okf/index.js";
 import type { GraphNode } from "../okf/graph.js";
 import { runMutation, type AgentOptions } from "./agent.js";
+import { isPrivateNote } from "../okf/private-box.js";
 import { archiveInbox, formatInboxSignal, listInbox } from "./inbox.js";
 import { runClerk } from "./clerk.js";
 
@@ -38,7 +39,7 @@ export async function runDream(
 ): Promise<DreamReport> {
   const queued = await listInbox(kb.bundle.root);
   const clerk = queued.length > 0 ? await runClerk(kb, queued) : { filed: [], skipped: [], filesChanged: [] };
-  const inbox = await listInbox(kb.bundle.root);
+  const inbox = (await listInbox(kb.bundle.root)).filter((n) => !isPrivateNote(n));
 
   const signals: string[] = [];
 

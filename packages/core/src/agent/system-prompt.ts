@@ -4,6 +4,8 @@ export interface PromptContext {
   /** Compact tree listing to orient the agent without a tool round-trip. */
   treeSummary: string;
   mode: "query" | "mutate" | "chat";
+  /** This query may read `/.private/`. Mutations and dreams stay locked. */
+  includePrivate?: boolean;
 }
 
 export function buildSystemPrompt(ctx: PromptContext): string {
@@ -33,7 +35,15 @@ export function buildSystemPrompt(ctx: PromptContext): string {
 ## Current bundle layout
 
 ${ctx.treeSummary || "(empty bundle)"}
+${
+  ctx.includePrivate
+    ? `
+## Private box (unlocked for this query only)
 
+Concepts under \`/.private/\` are visible. Answer from them when they are relevant. Do not copy private contents into a public concept. If a later mutation runs, it will not see this tree.
+`
+    : ""
+}
 ${modeSection(ctx.mode)}`;
 }
 

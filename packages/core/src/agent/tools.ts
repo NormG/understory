@@ -27,7 +27,12 @@ const logSummary = z
     "One past-tense sentence for the update log, with bundle-relative links, e.g. 'Added [Billing API](/apis/billing-api.md).'"
   );
 
-export function buildReadTools(kb: KnowledgeBase, trace?: TraceRecorder) {
+export function buildReadTools(
+  kb: KnowledgeBase,
+  trace?: TraceRecorder,
+  scope: { includePrivate?: boolean } = {}
+) {
+  const includePrivate = scope.includePrivate === true;
   return {
     search_knowledge: tool({
       description:
@@ -38,12 +43,12 @@ export function buildReadTools(kb: KnowledgeBase, trace?: TraceRecorder) {
         tags: z.array(z.string()).optional().describe("Require ALL of these tags"),
       }),
       execute: async ({ query, type, tags }) => {
-        const hits = await kb.search(query, { type, tags });
+        const hits = await kb.search(query, { type, tags, includePrivate });
         trace?.record("search_knowledge", query, hits.map((h) => h.path));
         if (hits.length > 0) return hits;
         // Keyword miss ≠ knowledge absent. Put the map in the tool result so
         // the model's next step is to read plausible concepts, not give up.
-        const tree = formatTree(await kb.listTree());
+        const tree = formatTree(await kb.listTree({ includePrivate }));
         return {
           hits: [],
           notice:
@@ -56,7 +61,7 @@ export function buildReadTools(kb: KnowledgeBase, trace?: TraceRecorder) {
       description: "Read one concept document in full: frontmatter and markdown body.",
       inputSchema: z.object({ path: conceptPath }),
       execute: async ({ path }) => {
-        const c = await kb.readConcept(path);
+        const c = await kb.readConcept(path, { includePrivate });
         trace?.record("read_concept", c.path, [c.path]);
         return { path: c.path, frontmatter: c.frontmatter, body: c.body };
       },
@@ -67,7 +72,7 @@ export function buildReadTools(kb: KnowledgeBase, trace?: TraceRecorder) {
       inputSchema: z.object({}),
       execute: async () => {
         trace?.record("list_directory", "", []);
-        return formatTree(await kb.listTree());
+        return formatTree(await kb.listTree({ includePrivate }));
       },
     }),
     lint_knowledge: tool({

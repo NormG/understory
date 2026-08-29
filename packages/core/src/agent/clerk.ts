@@ -1,4 +1,5 @@
 import type { KnowledgeBase } from "../okf/index.js";
+import { isPrivateNote, privateConceptTitle, remapToPrivatePath } from "../okf/private-box.js";
 import { archiveInbox, type InboxNote } from "./inbox.js";
 
 export interface ClerkSkip {
@@ -44,6 +45,9 @@ async function fileOne(
   kb: KnowledgeBase,
   note: InboxNote
 ): Promise<{ ok: true; wrote: boolean; path: string } | { ok: false; reason: string }> {
+  if (isPrivateNote(note)) {
+    return filePrivate(kb, note);
+  }
   if (note.kind === "update") return { ok: false, reason: "kind=update" };
   const path = note.suggestedPath;
   if (!path) return { ok: false, reason: "no suggested_path" };
@@ -60,4 +64,30 @@ async function fileOne(
     `Clerk appended an inbox note to ${existing.path}.`
   );
   return { ok: true, wrote: true, path: existing.path };
+}
+
+/**
+ * File into `/.private/` with no LLM. Log summary must not repeat the note body.
+ * Private notes never wait for the librarian dream.
+ */
+async function filePrivate(
+  kb: KnowledgeBase,
+  note: InboxNote
+): Promise<{ ok: true; wrote: boolean; path: string }> {
+  const dest = remapToPrivatePath(note.suggestedPath);
+  if (await kb.bundle.exists(dest)) {
+    const existing = await kb.readConcept(dest, { includePrivate: true });
+    if (existing.body.includes(note.content)) {
+      return { ok: true, wrote: false, path: existing.path };
+    }
+    await kb.patchConcept(dest, { appendBody: note.content }, "Filed a private inbox note.");
+    return { ok: true, wrote: true, path: dest };
+  }
+  await kb.writeConcept(
+    dest,
+    { type: "Private", title: privateConceptTitle(dest) },
+    note.content,
+    "Filed a private inbox note."
+  );
+  return { ok: true, wrote: true, path: dest };
 }

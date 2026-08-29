@@ -4,6 +4,7 @@ import { Bundle } from "./bundle.js";
 import { withBundleLock } from "./bundle-lock.js";
 import { pruneEmptyDirs, regenerateIndexChain } from "./indexer.js";
 import { appendLog, readLog } from "./logger.js";
+import type { WalkOptions } from "./bundle.js";
 import { searchBundle, listTypes, type SearchOptions } from "./search.js";
 import { validateBundle } from "./validate.js";
 import { lintBundle, type LintReport } from "./lint.js";
@@ -40,20 +41,20 @@ export class KnowledgeBase {
 
   // ── Reads (no queue) ────────────────────────────────────────────────
 
-  readConcept(conceptPath: string): Promise<Concept> {
-    return this.bundle.readConcept(conceptPath);
+  readConcept(conceptPath: string, options?: WalkOptions): Promise<Concept> {
+    return this.bundle.readConcept(conceptPath, options);
   }
 
-  listTree(): Promise<TreeNode> {
-    return this.bundle.listTree();
+  listTree(options?: WalkOptions): Promise<TreeNode> {
+    return this.bundle.listTree("/", options);
   }
 
   search(query: string, options?: SearchOptions): Promise<SearchHit[]> {
     return searchBundle(this.bundle, query, options);
   }
 
-  listTypes(): Promise<string[]> {
-    return listTypes(this.bundle);
+  listTypes(options?: WalkOptions): Promise<string[]> {
+    return listTypes(this.bundle, options);
   }
 
   readLog(): Promise<LogEntry[]> {

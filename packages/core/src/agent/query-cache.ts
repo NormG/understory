@@ -59,7 +59,7 @@ export async function runQueryCached(
   runner: typeof runQuery = runQuery,
   hot: (kb: KnowledgeBase, q: string, o: AgentOptions, g?: HotGenerate) => Promise<string | null> = hotLookup
 ): Promise<CachedQueryResult> {
-  if (process.env.QUERY_CACHE === "false") {
+  if (process.env.QUERY_CACHE === "false" || options.includePrivate) {
     return { ...(await runner(kb, question, options)), cached: false, source: "deep" };
   }
 

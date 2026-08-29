@@ -5,6 +5,7 @@ export interface SearchOptions {
   type?: string;
   tags?: string[];
   limit?: number;
+  includePrivate?: boolean;
 }
 
 /**
@@ -20,13 +21,13 @@ export async function searchBundle(
     .toLowerCase()
     .split(/\s+/)
     .filter((t) => t.length > 1);
-  const paths = await bundle.listConceptPaths();
+  const paths = await bundle.listConceptPaths("/", { includePrivate: options.includePrivate });
   const hits: SearchHit[] = [];
 
   for (const conceptPath of paths) {
     let concept;
     try {
-      concept = await bundle.readConcept(conceptPath);
+      concept = await bundle.readConcept(conceptPath, { includePrivate: options.includePrivate });
     } catch {
       continue; // Permissive: skip unreadable files.
     }
@@ -84,12 +85,17 @@ export async function searchBundle(
 }
 
 /** Distinct `type` values in use across the bundle (fed to the agent's system prompt). */
-export async function listTypes(bundle: Bundle): Promise<string[]> {
-  const paths = await bundle.listConceptPaths();
+export async function listTypes(
+  bundle: Bundle,
+  options: { includePrivate?: boolean } = {}
+): Promise<string[]> {
+  const paths = await bundle.listConceptPaths("/", { includePrivate: options.includePrivate });
   const types = new Set<string>();
   for (const p of paths) {
     try {
-      const { frontmatter } = await bundle.readConcept(p);
+      const { frontmatter } = await bundle.readConcept(p, {
+        includePrivate: options.includePrivate,
+      });
       if (frontmatter.type) types.add(frontmatter.type);
     } catch {
       // skip

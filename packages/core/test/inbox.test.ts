@@ -50,6 +50,13 @@ describe("inbox", () => {
     expect(listed[0].content).toBe("old note");
   });
 
+  it("stores the private flag", async () => {
+    const note = await enqueueInbox(root, "box note", "/x.md", "add", { private: true });
+    expect(note.private).toBe(true);
+    const listed = await listInbox(root);
+    expect(listed[0].private).toBe(true);
+  });
+
   it("refuses empty content", async () => {
     await expect(enqueueInbox(root, "   ")).rejects.toThrow(/empty/);
   });

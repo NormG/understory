@@ -1,6 +1,19 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { KnowledgeBase, countInbox, enqueueInbox, isDreamBusy, runClerk, runMutation, runQueryCached, type MutationOutcome } from "@understory/core";
+import {
+  KnowledgeBase,
+  LOCKED_MESSAGE,
+  countInbox,
+  enqueueInbox,
+  isDreamBusy,
+  isPrivatePath,
+  remapToPrivatePath,
+  runClerk,
+  runMutation,
+  runQueryCached,
+  unlockPrivateBox,
+  type MutationOutcome,
+} from "@understory/core";
 import { buildSeedMemory, seedInstructions } from "./seed.js";
 
 /**
@@ -37,9 +50,15 @@ export async function buildMcpServer(kb: KnowledgeBase): Promise<McpServer> {
     {
       title: "Query the knowledge base",
       description: queryDescription(seed),
-      inputSchema: { question: z.string().describe("The question to answer") },
+      inputSchema: {
+        question: z.string().describe("The question to answer"),
+        private_key: z
+          .string()
+          .optional()
+          .describe("Unlock the private box for this query. Wrong or missing key: Locked."),
+      },
     },
-    async ({ question }) => {
+    async ({ question, private_key }) => {
       if (await isDreamBusy()) {
         return {
           content: [
@@ -50,7 +69,11 @@ export async function buildMcpServer(kb: KnowledgeBase): Promise<McpServer> {
           ],
         };
       }
-      const { answer, source } = await runQueryCached(kb, question);
+      if (private_key !== undefined && !unlockPrivateBox(private_key)) {
+        return { content: [{ type: "text", text: LOCKED_MESSAGE }] };
+      }
+      const includePrivate = private_key !== undefined;
+      const { answer, source } = await runQueryCached(kb, question, { includePrivate });
       const marker = source === "cache" ? "\n\n(cached answer)" : source === "hot" ? "\n\n(hot memory)" : "";
       return {
         content: [{ type: "text", text: `${answer}${marker}` }],
@@ -119,16 +142,48 @@ export async function buildMcpServer(kb: KnowledgeBase): Promise<McpServer> {
     {
       title: "Add knowledge",
       description:
-        "Record free-form knowledge. Dropped in the mailbox. The mail clerk appends immediately if suggested_path already exists (no LLM). Otherwise it waits for the clerk sweep or the stacks dream.",
+        "Record free-form knowledge. Dropped in the mailbox. The mail clerk appends immediately if suggested_path already exists (no LLM). Otherwise it waits for the clerk sweep or the stacks dream. Set private=true and private_key to file into the locked box.",
       inputSchema: {
         content: z.string().describe("The knowledge to record, in any prose form"),
         suggested_path: z
           .string()
           .optional()
           .describe('Optional bundle path hint, e.g. "/apis/payments.md"'),
+        private: z
+          .boolean()
+          .optional()
+          .describe("File into /.private/. Requires private_key. The dream never sees this note."),
+        private_key: z
+          .string()
+          .optional()
+          .describe("Unlock the private box to write. Wrong or missing key: Locked."),
       },
     },
-    async ({ content, suggested_path }) => {
+    async ({ content, suggested_path, private: privateNote, private_key }) => {
+      const wantPrivate = privateNote === true || (suggested_path != null && isPrivatePath(suggested_path));
+      if (wantPrivate) {
+        if (!unlockPrivateBox(private_key)) {
+          return { content: [{ type: "text" as const, text: LOCKED_MESSAGE }] };
+        }
+        const dest = remapToPrivatePath(suggested_path);
+        const note = await enqueueInbox(kb.bundle.root, content, dest, "add", { private: true });
+        const clerk = await runClerk(kb, [note]);
+        const pending = await countInbox(kb.bundle.root);
+        await refreshSeed();
+        const path = clerk.filesChanged[0] ?? dest;
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text:
+                `Filed by mail clerk into the private box (no LLM).\n` +
+                `id: ${note.id}\n` +
+                `path: ${path}\n` +
+                `pending: ${pending}`,
+            },
+          ],
+        };
+      }
       const note = await enqueueInbox(kb.bundle.root, content, suggested_path);
       const clerk = await runClerk(kb, [note]);
       const pending = await countInbox(kb.bundle.root);
